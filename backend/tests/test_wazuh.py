@@ -1,7 +1,13 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
+os.environ.setdefault("APP_API_KEY", "test-only-api-key-long-enough-32")
+
+from app import main
 from app.config import Settings
 from app.database import connect, initialize
 from app.wazuh import ingest_alerts, normalize_alert
@@ -84,6 +90,66 @@ class WazuhAlertTests(unittest.TestCase):
             self.assertEqual(executions[0]["command"], "firewall-drop")
             self.assertEqual(saved_command["playbook_name"], "Block SSH source")
             self.assertEqual(saved_command["command"], "firewall-drop")
+
+
+class CaseNoteApiTests(unittest.TestCase):
+    def test_case_detail_returns_timestamped_analyst_notes_in_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = test_settings(str(Path(directory) / "stackops.sqlite"))
+            original_settings = main.settings
+            main.settings = settings
+            main.app.dependency_overrides[main.get_settings] = lambda: settings
+            try:
+                with TestClient(main.app) as client:
+                    headers = {"X-API-Key": settings.api_key}
+                    created_case = client.post(
+                        "/api/cases",
+                        headers=headers,
+                        json={"title": "Credential investigation", "description": "Initial summary"},
+                    )
+                    self.assertEqual(created_case.status_code, 201)
+                    case_id = created_case.json()["id"]
+
+                    first_note = client.post(
+                        f"/api/cases/{case_id}/notes",
+                        headers=headers,
+                        json={"author": " Analyst One ", "body": " Reviewed authentication events. "},
+                    )
+                    second_note = client.post(
+                        f"/api/cases/{case_id}/notes",
+                        headers=headers,
+                        json={"author": "Analyst Two", "body": "Confirmed repeated failures."},
+                    )
+                    self.assertEqual(first_note.status_code, 201)
+                    self.assertEqual(second_note.status_code, 201)
+                    self.assertEqual(first_note.json()["author"], "Analyst One")
+                    self.assertEqual(first_note.json()["body"], "Reviewed authentication events.")
+                    self.assertTrue(first_note.json()["created_at"])
+
+                    detail = client.get(f"/api/cases/{case_id}", headers=headers)
+                    self.assertEqual(detail.status_code, 200)
+                    self.assertEqual(
+                        [note["author"] for note in detail.json()["notes"]],
+                        ["Analyst One", "Analyst Two"],
+                    )
+                    listed_case = client.get("/api/cases", headers=headers).json()[0]
+                    self.assertEqual(listed_case["notes_count"], 2)
+
+                    empty_note = client.post(
+                        f"/api/cases/{case_id}/notes",
+                        headers=headers,
+                        json={"author": "Analyst Three", "body": "   "},
+                    )
+                    missing_case = client.post(
+                        "/api/cases/999/notes",
+                        headers=headers,
+                        json={"author": "Analyst Three", "body": "A note"},
+                    )
+                    self.assertEqual(empty_note.status_code, 422)
+                    self.assertEqual(missing_case.status_code, 404)
+            finally:
+                main.app.dependency_overrides.pop(main.get_settings, None)
+                main.settings = original_settings
 
 
 if __name__ == "__main__":

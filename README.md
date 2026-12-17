@@ -5,7 +5,7 @@ A separate, lightweight SOC console for Wazuh alert triage, incident cases, and 
 ## What it does
 
 - Polls Wazuh Indexer alert indices and stores normalized alerts locally.
-- Turns alerts into cases with severity, status, assignee, and linked-alert tracking.
+- Turns alerts into ticket-style cases with severity, status, assignee, linked alerts, and an append-only analyst notes timeline.
 - Queues playbook runs for matching Wazuh rule IDs or manual triage.
 - Requires an operator to approve or reject every run before sending a Wazuh active response.
 - Restricts response commands to the server-side `WAZUH_ALLOWED_COMMANDS` allowlist.
@@ -73,11 +73,28 @@ The Wazuh API target must expose `PUT /active-response` for approved playbook ac
 ### Verify the alert-to-case workflow
 
 1. In the console, use **Sync alerts** and confirm alerts appear.
-2. Create a case and link it to an alert. In **Cases**, use **Edit notes** to update its investigation description; editing replaces the existing description, so preserve any text you want to keep.
-3. Queue a playbook run and review it in the approvals/execution view.
-4. Approve only after confirming the target Wazuh API exposes the active-response endpoint and the command is configured on the Manager.
+2. Create a case from an alert or link an alert to a new case.
+3. Open the case ticket. Review its summary and linked alerts; add analyst notes to the timeline with the analyst name and investigation update.
+4. Queue a playbook run from an alert and review it in the approvals/execution view.
+5. Approve only after confirming the target Wazuh API exposes the active-response endpoint and the command is configured on the Manager.
 
 The test deployment verified alert ingestion using a synthetic document written directly to the Indexer. That checks the Indexer-to-console path, not Wazuh log decoding or rule generation; use a real event from an enrolled agent to validate those stages.
+
+## Screenshots
+
+These workflow screenshots use synthetic example data. IP addresses shown are documentation-only addresses and must not be used as live block targets.
+
+### Alerts and playbook queue
+
+![Alert triage and playbook selection](docs/screenshots/alert-triage.png)
+
+### Case ticket and analyst notes
+
+![Ticket-style case details and analyst notes timeline](docs/screenshots/case-ticket.png)
+
+### Approval workflow
+
+![Human approval queue for response playbooks](docs/screenshots/approval-queue.png)
 
 ## Local development
 
@@ -113,6 +130,7 @@ Open [http://localhost:5173](http://localhost:5173). Set the Wazuh environment v
 - Put the console behind HTTPS and restrict network access. The API key is a shared credential, not per-user authentication; the approver name is an audit label, not identity verification.
 - Rule triggers create **pending approvals only**. They never execute actions automatically.
 - Playbook commands are checked against the server-side allowlist, not trusted from browser input.
+- Case notes are append-only and timestamped. Analyst names are self-reported audit labels, not verified identities.
 - Do not expose this console or its Wazuh API credentials to untrusted networks. Use least-privilege Wazuh accounts and review response-command configuration on the Wazuh manager.
 
 ## API overview
@@ -121,6 +139,7 @@ All `/api/*` routes except `/api/health` require the `X-API-Key` header.
 
 - `GET /api/alerts`, `POST /api/alerts/sync`
 - `GET/POST /api/cases`, `GET/PATCH /api/cases/{id}`
+- `POST /api/cases/{id}/notes`
 - `GET/POST /api/playbooks`, `PUT /api/playbooks/{id}`
 - `POST /api/playbooks/{id}/runs`, `GET /api/executions`
 - `POST /api/executions/{id}/approve`, `POST /api/executions/{id}/reject`

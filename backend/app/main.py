@@ -74,6 +74,11 @@ class CaseUpdate(BaseModel):
     assigned_to: str | None = Field(default=None, max_length=100)
 
 
+class CaseNoteCreate(BaseModel):
+    author: str = Field(min_length=1, max_length=100)
+    body: str = Field(min_length=1, max_length=5000)
+
+
 class PlaybookInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=2000)
@@ -151,7 +156,8 @@ def list_cases(settings: Settings = Depends(get_settings)) -> list[dict[str, Any
     with connect(settings) as db:
         rows = db.execute(
             """
-            SELECT c.*, COUNT(ca.alert_id) AS alert_count
+            SELECT c.*, COUNT(ca.alert_id) AS alert_count,
+                   (SELECT COUNT(*) FROM case_notes cn WHERE cn.case_id = c.id) AS notes_count
             FROM cases c LEFT JOIN case_alerts ca ON ca.case_id = c.id
             GROUP BY c.id ORDER BY c.updated_at DESC
             """
@@ -178,6 +184,7 @@ def create_case(body: CaseCreate, settings: Settings = Depends(get_settings)) ->
         row = db.execute("SELECT * FROM cases WHERE id = ?", (case_id,)).fetchone()
         result = row_dict(row)
         result["alert_count"] = 1 if body.alert_id else 0
+        result["notes_count"] = 0
         return result
 
 
@@ -188,6 +195,10 @@ def get_case(case_id: int, settings: Settings = Depends(get_settings)) -> dict[s
         if not case:
             raise HTTPException(status_code=404, detail="Case not found.")
         result = row_dict(case)
+        result["notes_count"] = db.execute(
+            "SELECT COUNT(*) FROM case_notes WHERE case_id = ?",
+            (case_id,),
+        ).fetchone()[0]
         result["alerts"] = [
             row_dict(row)
             for row in db.execute(
@@ -195,7 +206,38 @@ def get_case(case_id: int, settings: Settings = Depends(get_settings)) -> dict[s
                 (case_id,),
             ).fetchall()
         ]
+        result["notes"] = [
+            row_dict(row)
+            for row in db.execute(
+                "SELECT * FROM case_notes WHERE case_id = ? ORDER BY created_at, id",
+                (case_id,),
+            ).fetchall()
+        ]
         return result
+
+
+@app.post("/api/cases/{case_id}/notes", status_code=201, dependencies=[Depends(authorized)])
+def add_case_note(
+    case_id: int,
+    body: CaseNoteCreate,
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    author = body.author.strip()
+    note = body.body.strip()
+    if not author or not note:
+        raise HTTPException(status_code=422, detail="Analyst name and note text are required.")
+    created_at = utc_now()
+    with connect(settings) as db:
+        if not db.execute("SELECT 1 FROM cases WHERE id = ?", (case_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Case not found.")
+        cursor = db.execute(
+            "INSERT INTO case_notes (case_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+            (case_id, author, note, created_at),
+        )
+        db.execute("UPDATE cases SET updated_at = ? WHERE id = ?", (created_at, case_id))
+        return row_dict(
+            db.execute("SELECT * FROM case_notes WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        )
 
 
 @app.patch("/api/cases/{case_id}", dependencies=[Depends(authorized)])
@@ -218,7 +260,8 @@ def update_case(
         )
         row = db.execute(
             """
-            SELECT c.*, COUNT(ca.alert_id) AS alert_count
+            SELECT c.*, COUNT(ca.alert_id) AS alert_count,
+                   (SELECT COUNT(*) FROM case_notes cn WHERE cn.case_id = c.id) AS notes_count
             FROM cases c LEFT JOIN case_alerts ca ON ca.case_id = c.id
             WHERE c.id = ? GROUP BY c.id
             """,

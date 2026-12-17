@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -43,9 +43,18 @@ type CaseItem = {
   severity: string;
   assigned_to: string;
   alert_count: number;
+  notes_count: number;
   created_at: string;
   updated_at: string;
 };
+type CaseNote = {
+  id: number;
+  case_id: number;
+  author: string;
+  body: string;
+  created_at: string;
+};
+type CaseDetail = CaseItem & { alerts: Alert[]; notes: CaseNote[] };
 type Playbook = {
   id: number;
   name: string;
@@ -97,6 +106,13 @@ function App() {
   const [view, setView] = useState<View>("Overview");
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [cases, setCases] = useState<CaseItem[]>([]);
+  const [selectedCaseId, setSelectedCaseId] = useState<number | null>(null);
+  const [caseDetail, setCaseDetail] = useState<CaseDetail | null>(null);
+  const [caseDetailLoading, setCaseDetailLoading] = useState(false);
+  const [analystName, setAnalystName] = useState(
+    () => sessionStorage.getItem("stackops-analyst-name") ?? "",
+  );
+  const [noteText, setNoteText] = useState("");
   const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
   const [executions, setExecutions] = useState<Execution[]>([]);
   const [allowedCommands, setAllowedCommands] = useState<string[]>([]);
@@ -112,6 +128,7 @@ function App() {
     command: "firewall-drop",
     trigger_rule_id: "",
   });
+  const caseRequestId = useRef(0);
 
   const api = useCallback(
     async <T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -283,16 +300,67 @@ function App() {
 
   async function updateCaseStatus(item: CaseItem, status: string) {
     try {
-      await api(`/api/cases/${item.id}`, { method: "PATCH", body: JSON.stringify({ status }) });
+      const updated = await api<CaseItem>(`/api/cases/${item.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      });
+      if (selectedCaseId === item.id && caseDetail) {
+        setCaseDetail({ ...caseDetail, ...updated });
+      }
       await loadData();
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not update case.");
     }
   }
 
+  async function openCase(item: CaseItem) {
+    const requestId = ++caseRequestId.current;
+    setSelectedCaseId(item.id);
+    setCaseDetail(null);
+    setCaseDetailLoading(true);
+    setError("");
+    try {
+      const detail = await api<CaseDetail>(`/api/cases/${item.id}`);
+      if (requestId === caseRequestId.current) setCaseDetail(detail);
+    } catch (requestError) {
+      if (requestId === caseRequestId.current) {
+        setError(requestError instanceof Error ? requestError.message : "Could not load case details.");
+      }
+    } finally {
+      if (requestId === caseRequestId.current) setCaseDetailLoading(false);
+    }
+  }
+
+  function closeCase() {
+    caseRequestId.current += 1;
+    setSelectedCaseId(null);
+    setCaseDetail(null);
+    setCaseDetailLoading(false);
+    setNoteText("");
+  }
+
+  async function addCaseNote(event: React.FormEvent) {
+    event.preventDefault();
+    if (!caseDetail || !analystName.trim() || !noteText.trim()) return;
+    try {
+      await api<CaseNote>(`/api/cases/${caseDetail.id}/notes`, {
+        method: "POST",
+        body: JSON.stringify({ author: analystName.trim(), body: noteText.trim() }),
+      });
+      sessionStorage.setItem("stackops-analyst-name", analystName.trim());
+      setNoteText("");
+      setNotice("Investigation note added to the case.");
+      const detail = await api<CaseDetail>(`/api/cases/${caseDetail.id}`);
+      setCaseDetail(detail);
+      await loadData();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not add case note.");
+    }
+  }
+
   async function editCaseDetails(item: CaseItem) {
     const description = window.prompt(
-      "Update investigation details. Existing text will be replaced.",
+      "Edit the case summary. Existing text will be replaced.",
       item.description,
     );
     if (description === null) return;
@@ -301,6 +369,9 @@ function App() {
         method: "PATCH",
         body: JSON.stringify({ description }),
       });
+      if (selectedCaseId === item.id) {
+        setCaseDetail(await api<CaseDetail>(`/api/cases/${item.id}`));
+      }
       setNotice("Case investigation details updated.");
       await loadData();
     } catch (requestError) {
@@ -429,22 +500,93 @@ function App() {
           )}
 
           {view === "Cases" && (
-            <>
-              <PageHeading eyebrow="INCIDENT MANAGEMENT" title="Cases" subtitle="Track investigations, ownership, and linked Wazuh alerts." action={<button className="primary-button" onClick={() => void createCase()}><Plus size={16} /> New case</button>} />
-              <section className="panel table-panel">
-                {cases.length === 0 ? <EmptyState icon={FileText} title="No cases yet" detail="Create a case from an alert or start an investigation." /> :
-                  <div className="table-scroll"><table><thead><tr><th>CASE</th><th>SEVERITY</th><th>STATUS</th><th>ALERTS</th><th>ASSIGNEE</th><th>UPDATED</th><th /></tr></thead>
-                    <tbody>{cases.map((item) => <tr key={item.id}>
-                      <td><div className="case-name"><span className="case-id">CS-{String(item.id).padStart(4, "0")}</span><strong>{item.title}</strong></div><div className="sub-cell">{item.description || "No description"}</div></td>
-                      <td><span className={`severity-pill ${item.severity}`}>{item.severity}</span></td>
-                      <td><select className={`status-select ${item.status}`} value={item.status} onChange={(event) => void updateCaseStatus(item, event.target.value)}><option value="open">Open</option><option value="investigating">Investigating</option><option value="resolved">Resolved</option><option value="closed">Closed</option></select></td>
-                      <td><span className="count-cell"><Activity size={14} /> {item.alert_count}</span></td>
-                      <td>{item.assigned_to || <span className="muted">Unassigned</span>}</td>
-                      <td className="muted">{formatTime(item.updated_at)}</td>
-                      <td><button className="text-button" onClick={() => void editCaseDetails(item)}><FileText size={13} /> Edit notes</button></td>
-                    </tr>)}</tbody></table></div>}
+            selectedCaseId === null ? (
+              <>
+                <PageHeading eyebrow="INCIDENT MANAGEMENT" title="Cases" subtitle="Track investigations, ownership, and linked Wazuh alerts." action={<button className="primary-button" onClick={() => void createCase()}><Plus size={16} /> New case</button>} />
+                <section className="panel table-panel">
+                  {cases.length === 0 ? <EmptyState icon={FileText} title="No cases yet" detail="Create a case from an alert or start an investigation." /> :
+                    <div className="table-scroll"><table><thead><tr><th>CASE</th><th>SEVERITY</th><th>STATUS</th><th>ALERTS</th><th>NOTES</th><th>ASSIGNEE</th><th>UPDATED</th><th /></tr></thead>
+                      <tbody>{cases.map((item) => <tr key={item.id}>
+                        <td><div className="case-name"><span className="case-id">CS-{String(item.id).padStart(4, "0")}</span><strong>{item.title}</strong></div><div className="sub-cell">{item.description || "No summary"}</div></td>
+                        <td><span className={`severity-pill ${item.severity}`}>{item.severity}</span></td>
+                        <td><select className={`status-select ${item.status}`} value={item.status} onChange={(event) => void updateCaseStatus(item, event.target.value)}><option value="open">Open</option><option value="investigating">Investigating</option><option value="resolved">Resolved</option><option value="closed">Closed</option></select></td>
+                        <td><span className="count-cell"><Activity size={14} /> {item.alert_count}</span></td>
+                        <td>{item.notes_count}</td>
+                        <td>{item.assigned_to || <span className="muted">Unassigned</span>}</td>
+                        <td className="muted">{formatTime(item.updated_at)}</td>
+                        <td><button className="text-button" onClick={() => void openCase(item)}>Open ticket <ChevronRight size={13} /></button></td>
+                      </tr>)}</tbody></table></div>}
+                </section>
+              </>
+            ) : caseDetail ? (
+              <>
+                <PageHeading
+                  eyebrow={`CASE CS-${String(caseDetail.id).padStart(4, "0")}`}
+                  title={caseDetail.title}
+                  subtitle="Investigation record, linked evidence, and analyst activity."
+                  action={<button className="secondary-button" onClick={closeCase}><ChevronRight size={14} className="back-icon" /> Back to cases</button>}
+                />
+                <div className="case-detail-grid">
+                  <div className="case-detail-main">
+                    <section className="panel case-summary-panel">
+                      <div className="panel-title">
+                        <div><h2>Case overview</h2><p>Summary and current ownership</p></div>
+                        <button className="text-button" onClick={() => void editCaseDetails(caseDetail)}><FileText size={13} /> Edit summary</button>
+                      </div>
+                      <div className="case-properties">
+                        <div className="case-property"><span>Status</span><select className={`status-select ${caseDetail.status}`} value={caseDetail.status} onChange={(event) => void updateCaseStatus(caseDetail, event.target.value)}><option value="open">Open</option><option value="investigating">Investigating</option><option value="resolved">Resolved</option><option value="closed">Closed</option></select></div>
+                        <div className="case-property"><span>Severity</span><strong><span className={`severity-pill ${caseDetail.severity}`}>{caseDetail.severity}</span></strong></div>
+                        <div className="case-property"><span>Assignee</span><strong>{caseDetail.assigned_to || "Unassigned"}</strong></div>
+                        <div className="case-property"><span>Created</span><strong>{formatTime(caseDetail.created_at)}</strong></div>
+                      </div>
+                      <div className="case-summary-copy">
+                        <h3>Summary</h3>
+                        <p>{caseDetail.description || "No case summary has been added."}</p>
+                      </div>
+                    </section>
+
+                    <section className="panel linked-alerts-panel">
+                      <PanelTitle title={`Linked alerts (${caseDetail.alerts.length})`} subtitle="Evidence associated with this investigation" />
+                      {caseDetail.alerts.length === 0 ? <EmptyState icon={Activity} title="No linked alerts" detail="Create a case from an alert to link evidence." /> :
+                        <div className="linked-alert-list">{caseDetail.alerts.map((alert) => (
+                          <article className="linked-alert" key={alert.id}>
+                            <div className="linked-alert-heading"><strong>{alert.description || "Wazuh alert"}</strong><span className="rule-chip">Rule {alert.rule_id || "—"}</span></div>
+                            <div className="linked-alert-meta">
+                              <span className={`severity-pill ${levelName(alert.level).toLowerCase()}`}>{alert.level} · {levelName(alert.level)}</span>
+                              <span>{alert.agent_name || "Unknown agent"} ({alert.agent_id || "no agent ID"})</span>
+                              <time>{formatTime(alert.timestamp)}</time>
+                            </div>
+                          </article>
+                        ))}</div>}
+                    </section>
+                  </div>
+
+                  <section className="panel case-notes-panel">
+                    <PanelTitle title={`Analyst notes (${caseDetail.notes.length})`} subtitle="Append-only investigation timeline" />
+                    {caseDetail.notes.length === 0 ? <EmptyState icon={FileText} title="No analyst notes yet" detail="Add the first investigation update below." /> :
+                      <div className="case-note-list">{caseDetail.notes.map((note) => (
+                        <article className="case-note" key={note.id}>
+                          <div className="note-marker"><Fingerprint size={15} /></div>
+                          <div className="note-content">
+                            <div className="note-heading"><strong>{note.author}</strong><time>{formatTime(note.created_at)}</time></div>
+                            <p>{note.body}</p>
+                          </div>
+                        </article>
+                      ))}</div>}
+                    <form className="case-note-form" onSubmit={(event) => void addCaseNote(event)}>
+                      <label>Analyst name<input required maxLength={100} value={analystName} onChange={(event) => setAnalystName(event.target.value)} placeholder="e.g. Alex Morgan" /></label>
+                      <label>Investigation update<textarea required maxLength={5000} rows={5} value={noteText} onChange={(event) => setNoteText(event.target.value)} placeholder="Record evidence reviewed, findings, and next steps…" /></label>
+                      <div className="note-form-footer"><span>Notes are timestamped and cannot be edited or deleted.</span><button className="primary-button" type="submit" disabled={!noteText.trim() || !analystName.trim()}><Plus size={14} /> Add note</button></div>
+                    </form>
+                  </section>
+                </div>
+              </>
+            ) : (
+              <section className="panel case-loading">
+                <p>{caseDetailLoading ? "Loading case details…" : "Could not load this case."}</p>
+                <button className="secondary-button" onClick={closeCase}>Back to cases</button>
               </section>
-            </>
+            )
           )}
 
           {view === "Playbooks" && (
