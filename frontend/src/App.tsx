@@ -290,6 +290,24 @@ function App() {
     }
   }
 
+  async function editCaseDetails(item: CaseItem) {
+    const description = window.prompt(
+      "Update investigation details. Existing text will be replaced.",
+      item.description,
+    );
+    if (description === null) return;
+    try {
+      await api(`/api/cases/${item.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ description }),
+      });
+      setNotice("Case investigation details updated.");
+      await loadData();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not update case details.");
+    }
+  }
+
   function signOut() {
     sessionStorage.removeItem("stackops-api-key");
     setApiKey("");
@@ -423,7 +441,7 @@ function App() {
                       <td><span className="count-cell"><Activity size={14} /> {item.alert_count}</span></td>
                       <td>{item.assigned_to || <span className="muted">Unassigned</span>}</td>
                       <td className="muted">{formatTime(item.updated_at)}</td>
-                      <td><ChevronRight size={15} className="muted" /></td>
+                      <td><button className="text-button" onClick={() => void editCaseDetails(item)}><FileText size={13} /> Edit notes</button></td>
                     </tr>)}</tbody></table></div>}
               </section>
             </>

@@ -73,7 +73,7 @@ The Wazuh API target must expose `PUT /active-response` for approved playbook ac
 ### Verify the alert-to-case workflow
 
 1. In the console, use **Sync alerts** and confirm alerts appear.
-2. Create a case and link it to an alert.
+2. Create a case and link it to an alert. In **Cases**, use **Edit notes** to update its investigation description; editing replaces the existing description, so preserve any text you want to keep.
 3. Queue a playbook run and review it in the approvals/execution view.
 4. Approve only after confirming the target Wazuh API exposes the active-response endpoint and the command is configured on the Manager.
 
