@@ -31,6 +31,50 @@ def normalize_alert(document_id: str, source: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def normalize_vulnerability(document_id: str, source: dict[str, Any]) -> dict[str, Any]:
+    agent = source.get("agent")
+    vulnerability = source.get("vulnerability")
+    package = source.get("package")
+    host = source.get("host")
+    agent = agent if isinstance(agent, dict) else {}
+    vulnerability = vulnerability if isinstance(vulnerability, dict) else {}
+    package = package if isinstance(package, dict) else {}
+    os_info = host.get("os") if isinstance(host, dict) else {}
+    os_info = os_info if isinstance(os_info, dict) else {}
+    vulnerability_id = str(vulnerability.get("id", ""))
+    package_name = str(package.get("name", ""))
+    identity = {
+        "agent_id": str(agent.get("id", "")),
+        "vulnerability_id": vulnerability_id,
+        "package_name": package_name,
+        "package_version": str(package.get("version", "")),
+        "package_architecture": str(package.get("architecture", "")),
+    }
+    identity_value = identity if any(identity.values()) else {"document_id": document_id}
+    finding_id = hashlib.sha256(
+        json.dumps(identity_value, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    score = vulnerability.get("score") or {}
+    if not isinstance(score, dict):
+        score = {}
+    scanner = vulnerability.get("scanner") or {}
+    if not isinstance(scanner, dict):
+        scanner = {}
+    return {
+        "finding_id": finding_id,
+        **identity,
+        "agent_name": str(agent.get("name", "")),
+        "severity": str(vulnerability.get("severity", "Unknown")),
+        "score": score.get("base"),
+        "title": str(vulnerability.get("title", "")),
+        "published": str(vulnerability.get("published", "")),
+        "reference": str(scanner.get("reference", "")),
+        "condition": str(scanner.get("condition", "")),
+        "os_name": str(os_info.get("name", "")),
+        "os_version": str(os_info.get("version", "")),
+    }
+
+
 def ingest_alerts(settings: Settings, documents: list[dict[str, Any]]) -> int:
     inserted = 0
     with connect(settings) as db:
@@ -94,7 +138,7 @@ async def fetch_alerts(settings: Settings) -> int:
         "query": {"range": {"@timestamp": {"gte": since}}},
     }
     async with httpx.AsyncClient(
-        verify=settings.indexer_verify_tls,
+        verify=settings.indexer_ca_bundle or settings.indexer_verify_tls,
         timeout=20,
         auth=(settings.indexer_username, settings.indexer_password),
     ) as client:
@@ -108,6 +152,60 @@ async def fetch_alerts(settings: Settings) -> int:
     if not isinstance(hits, list):
         raise RuntimeError("Wazuh Indexer returned an unexpected alert search response.")
     return ingest_alerts(settings, hits)
+
+
+async def fetch_vulnerabilities(settings: Settings) -> list[dict[str, Any]]:
+    if not settings.indexer_url or not settings.indexer_username or not settings.indexer_password:
+        raise RuntimeError(
+            "Wazuh Indexer is not configured. Set WAZUH_INDEXER_URL, "
+            "WAZUH_INDEXER_USERNAME, and WAZUH_INDEXER_PASSWORD."
+        )
+    index_url = f"{settings.indexer_url}/{settings.vulnerability_index}"
+    findings = []
+    scroll_id = ""
+    async with httpx.AsyncClient(
+        verify=settings.indexer_ca_bundle or settings.indexer_verify_tls,
+        timeout=30,
+        auth=(settings.indexer_username, settings.indexer_password),
+    ) as client:
+        try:
+            response = await client.post(
+                f"{index_url}/_search?scroll=1m",
+                json={"size": 1000, "sort": ["_doc"], "query": {"match_all": {}}},
+            )
+            response.raise_for_status()
+            payload = response.json()
+            scroll_id = str(payload.get("_scroll_id", ""))
+            while True:
+                hits = payload.get("hits", {}).get("hits")
+                if not isinstance(hits, list):
+                    raise RuntimeError("Wazuh Indexer returned an unexpected vulnerability search response.")
+                for document in hits:
+                    source = document.get("_source")
+                    if not isinstance(source, dict):
+                        logger.warning("Skipping Wazuh vulnerability document without an object _source.")
+                        continue
+                    findings.append(normalize_vulnerability(str(document.get("_id", "")), source))
+                if not hits or not scroll_id:
+                    break
+                response = await client.post(
+                    f"{settings.indexer_url}/_search/scroll",
+                    json={"scroll": "1m", "scroll_id": scroll_id},
+                )
+                response.raise_for_status()
+                payload = response.json()
+                scroll_id = str(payload.get("_scroll_id", scroll_id))
+        finally:
+            if scroll_id:
+                try:
+                    await client.request(
+                        "DELETE",
+                        f"{settings.indexer_url}/_search/scroll",
+                        json={"scroll_id": [scroll_id]},
+                    )
+                except httpx.HTTPError:
+                    logger.warning("Could not clear the Wazuh vulnerability inventory scroll context.")
+    return findings
 
 
 async def trigger_active_response(

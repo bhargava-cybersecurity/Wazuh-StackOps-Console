@@ -4,6 +4,7 @@ services:
     env_file: .env
     environment:
       DATABASE_PATH: /data/stackops.sqlite
+      STACKOPS_DEMO_DATA: ${STACKOPS_DEMO_DATA:-false}
     volumes:
       - stackops-data:/data
     extra_hosts:
